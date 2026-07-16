@@ -18,7 +18,7 @@ const radii = [18, 24, 31, 39, 48, 58, 70, 84, 100];
 let W = 0, H = 0, bodies = [], particles = [], labels = [];
 let score = 0, best = Number(localStorage.getItem('purrfect-best') || 0);
 let nextLevel = 0, dropX = 0, running = true, started = false, sound = true;
-let combo = 0, lastMerge = 0, audioContext, dangerSince = 0;
+let combo = 0, lastMerge = 0, audioContext, dangerSince = 0, dragging = false;
 
 bestEl.textContent = best;
 
@@ -40,7 +40,7 @@ function circle(level, x, y, vx = 0, vy = 0) {
 function reset() {
   bodies = []; particles = []; labels = []; score = 0; combo = 0; dangerSince = 0;
   nextLevel = Math.floor(Math.random() * 3); dropX = W / 2; running = true; started = false;
-  over.classList.add('hidden'); ready.classList.remove('gone'); scoreEl.textContent = '0';
+  over.classList.add('hidden'); ready.classList.remove('gone'); scoreEl.textContent = '0'; dragging = false;
   drawPreview(); updateCombo();
 }
 
@@ -144,7 +144,7 @@ function physics() {
       a.squash = Math.max(a.squash, .045); b.squash = Math.max(b.squash, .045);
     }
   }
-  const blockedAtTop = bodies.some(cat => cat.y - cat.r < 70 && Math.abs(cat.vy) < 1.1 && performance.now() - cat.born > 800);
+  const blockedAtTop = bodies.length >= 8 && bodies.some(cat => cat.y - cat.r < 86 && Math.abs(cat.vy) < .55 && performance.now() - cat.born > 1100);
   if (blockedAtTop && !dangerSince) dangerSince = performance.now();
   if (!blockedAtTop) dangerSince = 0;
   if (started && dangerSince && performance.now() - dangerSince > 1250) {
@@ -171,9 +171,13 @@ function draw() {
 }
 
 function loop() { if (running) physics(); draw(); requestAnimationFrame(loop); }
-canvas.addEventListener('pointermove', event => { const rect = canvas.getBoundingClientRect(); dropX = Math.max(radii[nextLevel] + 2, Math.min(rect.width - radii[nextLevel] - 2, event.clientX - rect.left)); });
-canvas.addEventListener('pointerdown', event => { event.preventDefault(); const rect = canvas.getBoundingClientRect(); dropX = event.clientX - rect.left; drop(); });
+function moveDropGuide(event) { const rect = canvas.getBoundingClientRect(); dropX = Math.max(radii[nextLevel] + 2, Math.min(rect.width - radii[nextLevel] - 2, event.clientX - rect.left)); }
+canvas.addEventListener('pointermove', event => { if (dragging) moveDropGuide(event); });
+canvas.addEventListener('pointerdown', event => { if (!running) return; event.preventDefault(); dragging = true; canvas.setPointerCapture?.(event.pointerId); moveDropGuide(event); });
+canvas.addEventListener('pointerup', event => { if (!dragging) return; moveDropGuide(event); dragging = false; canvas.releasePointerCapture?.(event.pointerId); drop(); });
+canvas.addEventListener('pointercancel', () => { dragging = false; });
 document.querySelector('#restartButton').onclick = reset;
+document.querySelector('#newGameButton').onclick = reset;
 soundButton.onclick = () => { sound = !sound; soundButton.textContent = sound ? '♫' : '×'; };
 drawPreview(); loop();
 
