@@ -127,10 +127,13 @@ function physics() {
     if (cat.x - cat.r < 0 || cat.x + cat.r > W) { cat.x = cat.x - cat.r < 0 ? cat.r : W - cat.r; cat.vx *= -.52; cat.av += cat.vy * .003; cat.squash = .08; soundBounce(); }
     if (cat.y + cat.r > H) { cat.y = H - cat.r; cat.vy *= -.42; cat.vx *= .88; cat.av += cat.vx * .008; cat.squash = .12; if (Math.abs(cat.vy) > 1.2) soundBounce(); }
   }
-  for (let i = 0; i < bodies.length; i++) for (let j = i + 1; j < bodies.length; j++) {
+  let pendingMerge = null;
+  collisionLoop: for (let i = 0; i < bodies.length; i++) for (let j = i + 1; j < bodies.length; j++) {
     const a = bodies[i], b = bodies[j], dx = b.x - a.x, dy = b.y - a.y, distance = Math.hypot(dx, dy) || .1, min = a.r + b.r;
     if (distance >= min) continue;
-    if (a.level === b.level && performance.now() - Math.max(a.born, b.born) > 120) { merge(a, b); return; }
+    // Merges are collected first and applied after this collision pass. This keeps
+    // the physics array stable and makes every same-type contact merge reliably.
+    if (a.level === b.level && performance.now() - Math.max(a.born, b.born) > 30) { pendingMerge = { a, b }; break collisionLoop; }
     const nx = dx / distance, ny = dy / distance, overlap = (min - distance) * .52;
     a.x -= nx * overlap; a.y -= ny * overlap; b.x += nx * overlap; b.y += ny * overlap;
     const relativeSpeed = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
@@ -144,6 +147,7 @@ function physics() {
       a.squash = Math.max(a.squash, .045); b.squash = Math.max(b.squash, .045);
     }
   }
+  if (pendingMerge) { merge(pendingMerge.a, pendingMerge.b); return; }
   const blockedAtTop = bodies.length >= 8 && bodies.some(cat => cat.y - cat.r < 86 && Math.abs(cat.vy) < .55 && performance.now() - cat.born > 1100);
   if (blockedAtTop && !dangerSince) dangerSince = performance.now();
   if (!blockedAtTop) dangerSince = 0;
