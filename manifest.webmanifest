@@ -1,0 +1,10 @@
+{
+  "name": "Purrfect Pile — Cats Merge",
+  "short_name": "Purrfect Pile",
+  "description": "Merge tiny cats into giant floofs.",
+  "display": "standalone",
+  "orientation": "portrait",
+  "start_url": "./index.html",
+  "background_color": "#ffc8dc",
+  "theme_color": "#f8b6cf"
+}

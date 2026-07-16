@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="theme-color" content="#f8b6cf" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Purrfect Pile" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <title>Purrfect Pile</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="game-shell">
+      <header>
+        <div class="brand"><span class="paw">✦</span><div><h1>Purrfect Pile</h1><p>merge tiny cats. make big floofs.</p></div></div>
+        <button id="soundButton" class="icon-button" aria-label="Toggle sound">♫</button>
+      </header>
+      <section class="stats" aria-label="Game stats">
+        <div><span>SCORE</span><strong id="score">0</strong></div>
+        <div><span>BEST</span><strong id="best">0</strong></div>
+        <div class="next-card"><span>NEXT KITTY</span><canvas id="nextPreview" width="58" height="58"></canvas></div>
+      </section>
+      <section id="boardWrap" class="board-wrap" aria-label="Cats Merge game board">
+        <canvas id="game" aria-label="Tap or click to drop the next cat"></canvas>
+        <div id="ready" class="ready"><span>♡</span><strong>Tap to drop your first kitty!</strong></div>
+        <div id="gameOver" class="game-over hidden"><div class="game-over-card"><span>☁</span><h2>The pile got too floofy!</h2><p>Score <b id="finalScore">0</b></p><button id="restartButton">Play again <i>↻</i></button></div></div>
+      </section>
+      <p class="hint">Move left or right, then tap to drop · Match identical kitties to merge</p>
+      <div id="toast" class="toast" aria-live="polite"></div>
+      <footer><span>ZOOMIES COMBOS</span><div id="comboPips" class="combo-pips"><i></i><i></i><i></i><i></i><i></i></div><span id="comboText">ready to pounce</span></footer>
+    </main>
+    <script src="./game.js"></script>
+  </body>
+</html>
