@@ -1,4 +1,4 @@
-const CACHE = 'purrfect-pile-v1';
+const CACHE = 'purrfect-pile-v2';
 const ASSETS = ['./', './index.html', './style.css', './game.js', './manifest.webmanifest'];
 
 self.addEventListener('install', event => {

@@ -18,7 +18,7 @@ const radii = [18, 24, 31, 39, 48, 58, 70, 84, 100];
 let W = 0, H = 0, bodies = [], particles = [], labels = [];
 let score = 0, best = Number(localStorage.getItem('purrfect-best') || 0);
 let nextLevel = 0, dropX = 0, running = true, started = false, sound = true;
-let combo = 0, lastMerge = 0, audioContext;
+let combo = 0, lastMerge = 0, audioContext, dangerSince = 0;
 
 bestEl.textContent = best;
 
@@ -34,11 +34,11 @@ new ResizeObserver(resize).observe(canvas);
 resize();
 
 function circle(level, x, y, vx = 0, vy = 0) {
-  return { level, x, y, vx, vy, r: radii[level], born: performance.now(), squash: 0 };
+  return { level, x, y, vx, vy, r: radii[level], born: performance.now(), squash: 0, angle: (Math.random() - .5) * .18, av: (Math.random() - .5) * .015 };
 }
 
 function reset() {
-  bodies = []; particles = []; labels = []; score = 0; combo = 0;
+  bodies = []; particles = []; labels = []; score = 0; combo = 0; dangerSince = 0;
   nextLevel = Math.floor(Math.random() * 3); dropX = W / 2; running = true; started = false;
   over.classList.add('hidden'); ready.classList.remove('gone'); scoreEl.textContent = '0';
   drawPreview(); updateCombo();
@@ -67,7 +67,7 @@ function soundGameOver() { tone({ frequency: 180, end: 75, duration: .35, volume
 
 function drawCat(cat, x, y, r, context = ctx, alpha = 1) {
   const [, color, dark] = cats[cat.level];
-  context.save(); context.globalAlpha = alpha; context.translate(x, y);
+  context.save(); context.globalAlpha = alpha; context.translate(x, y); context.rotate(cat.angle || 0);
   const squash = cat.squash || 0;
   context.scale(1 + squash, 1 - squash * .65);
   const ear = r * .63;
@@ -104,13 +104,14 @@ function merge(a, b) {
   const level = a.level; if (level >= cats.length - 1) return;
   const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
   bodies = bodies.filter(item => item !== a && item !== b);
-  const upgraded = circle(level + 1, x, y, (a.vx + b.vx) / 5, (a.vy + b.vy) / 5);
-  upgraded.squash = .22; bodies.push(upgraded);
+  const upgraded = circle(level + 1, x, y, (a.vx + b.vx) / 4, (a.vy + b.vy) / 4);
+  upgraded.squash = .24; upgraded.angle = (a.angle + b.angle) / 2; upgraded.av = (a.av + b.av) / 2; bodies.push(upgraded);
   const now = performance.now(); combo = now - lastMerge < 1600 ? Math.min(5, combo + 1) : 1; lastMerge = now;
   const gain = (level + 1) * 10 * combo; score += gain; scoreEl.textContent = score;
   if (score > best) { best = score; localStorage.setItem('purrfect-best', best); bestEl.textContent = best; }
   updateCombo(); labels.push({ x, y: y - radii[level], text: `+${gain}`, life: 1 });
-  for (let i = 0; i < 17; i++) particles.push({ x, y, vx: (Math.random() - .5) * 6, vy: (Math.random() - .8) * 6, life: 1, color: cats[level + 1][1], kind: 'spark' });
+  particles.push({ x, y, vx: 0, vy: 0, life: .9, color: '#fff5a8', kind: 'flash' });
+  for (let i = 0; i < 24; i++) particles.push({ x, y, vx: (Math.random() - .5) * 7, vy: (Math.random() - .9) * 7, life: 1, color: i % 3 ? cats[level + 1][1] : '#fff6a5', kind: 'spark' });
   if (combo > 1) announce(`${combo}x ZOOMIES!`); else announce(cats[level + 1][0] + '!');
   soundMerge(level);
 }
@@ -122,20 +123,31 @@ function updateCombo() {
 
 function physics() {
   for (const cat of bodies) {
-    cat.vy += .19; cat.x += cat.vx; cat.y += cat.vy; cat.vx *= .995; cat.vy *= .995; cat.squash *= .82;
-    if (cat.x - cat.r < 0 || cat.x + cat.r > W) { cat.x = cat.x - cat.r < 0 ? cat.r : W - cat.r; cat.vx *= -.56; cat.squash = .08; soundBounce(); }
-    if (cat.y + cat.r > H) { cat.y = H - cat.r; cat.vy *= -.48; cat.squash = .12; if (Math.abs(cat.vy) > 1.2) soundBounce(); }
+    cat.vy += .2; cat.x += cat.vx; cat.y += cat.vy; cat.vx *= .997; cat.vy *= .997; cat.angle += cat.av; cat.av *= .992; cat.squash *= .82;
+    if (cat.x - cat.r < 0 || cat.x + cat.r > W) { cat.x = cat.x - cat.r < 0 ? cat.r : W - cat.r; cat.vx *= -.52; cat.av += cat.vy * .003; cat.squash = .08; soundBounce(); }
+    if (cat.y + cat.r > H) { cat.y = H - cat.r; cat.vy *= -.42; cat.vx *= .88; cat.av += cat.vx * .008; cat.squash = .12; if (Math.abs(cat.vy) > 1.2) soundBounce(); }
   }
   for (let i = 0; i < bodies.length; i++) for (let j = i + 1; j < bodies.length; j++) {
     const a = bodies[i], b = bodies[j], dx = b.x - a.x, dy = b.y - a.y, distance = Math.hypot(dx, dy) || .1, min = a.r + b.r;
     if (distance >= min) continue;
-    if (a.level === b.level && Math.abs(a.vy - b.vy) < 5) { merge(a, b); return; }
-    const nx = dx / distance, ny = dy / distance, overlap = (min - distance) / 2;
+    if (a.level === b.level && performance.now() - Math.max(a.born, b.born) > 120) { merge(a, b); return; }
+    const nx = dx / distance, ny = dy / distance, overlap = (min - distance) * .52;
     a.x -= nx * overlap; a.y -= ny * overlap; b.x += nx * overlap; b.y += ny * overlap;
     const relativeSpeed = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-    if (relativeSpeed < 0) { const impulse = -relativeSpeed * .56; a.vx -= impulse * nx; a.vy -= impulse * ny; b.vx += impulse * nx; b.vy += impulse * ny; }
+    if (relativeSpeed < 0) {
+      const impulse = -relativeSpeed * .58;
+      a.vx -= impulse * nx; a.vy -= impulse * ny; b.vx += impulse * nx; b.vy += impulse * ny;
+      const tangent = (b.vx - a.vx) * -ny + (b.vy - a.vy) * nx;
+      const friction = Math.max(-.16, Math.min(.16, tangent * .08));
+      a.vx += friction * ny; a.vy -= friction * nx; b.vx -= friction * ny; b.vy += friction * nx;
+      a.av -= tangent * .0025; b.av += tangent * .0025;
+      a.squash = Math.max(a.squash, .045); b.squash = Math.max(b.squash, .045);
+    }
   }
-  if (started && bodies.some(cat => cat.y - cat.r < 70 && performance.now() - cat.born > 1400)) {
+  const blockedAtTop = bodies.some(cat => cat.y - cat.r < 70 && Math.abs(cat.vy) < 1.1 && performance.now() - cat.born > 800);
+  if (blockedAtTop && !dangerSince) dangerSince = performance.now();
+  if (!blockedAtTop) dangerSince = 0;
+  if (started && dangerSince && performance.now() - dangerSince > 1250) {
     running = false; document.querySelector('#finalScore').textContent = score; over.classList.remove('hidden'); soundGameOver();
   }
 }
@@ -150,6 +162,7 @@ function draw() {
     particle.x += particle.vx; particle.y += particle.vy; particle.vy += particle.kind === 'spark' ? .14 : 0; particle.life -= particle.kind === 'spark' ? .035 : .04;
     ctx.save(); ctx.globalAlpha = Math.max(0, particle.life); ctx.strokeStyle = particle.color; ctx.fillStyle = particle.color;
     if (particle.kind === 'ring') { ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(particle.x, particle.y, (1 - particle.life) * 36, 0, 7); ctx.stroke(); }
+    else if (particle.kind === 'flash') { ctx.globalAlpha = Math.max(0, particle.life) * .65; ctx.beginPath(); ctx.arc(particle.x, particle.y, (1 - particle.life) * 85, 0, 7); ctx.fill(); }
     else { ctx.beginPath(); ctx.arc(particle.x, particle.y, 3.5 * particle.life, 0, 7); ctx.fill(); } ctx.restore();
   }
   particles = particles.filter(particle => particle.life > 0);
