@@ -164,10 +164,13 @@ function draw() {
   for (const cat of bodies) drawCat(cat, cat.x, cat.y, cat.r);
   for (const particle of particles) {
     particle.x += particle.vx; particle.y += particle.vy; particle.vy += particle.kind === 'spark' ? .14 : 0; particle.life -= particle.kind === 'spark' ? .035 : .04;
+    // A canvas arc cannot receive a negative radius. Expired particles used to
+    // throw here after the first merge and halt the requestAnimationFrame loop.
+    if (particle.life <= 0) continue;
     ctx.save(); ctx.globalAlpha = Math.max(0, particle.life); ctx.strokeStyle = particle.color; ctx.fillStyle = particle.color;
     if (particle.kind === 'ring') { ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(particle.x, particle.y, (1 - particle.life) * 36, 0, 7); ctx.stroke(); }
     else if (particle.kind === 'flash') { ctx.globalAlpha = Math.max(0, particle.life) * .65; ctx.beginPath(); ctx.arc(particle.x, particle.y, (1 - particle.life) * 85, 0, 7); ctx.fill(); }
-    else { ctx.beginPath(); ctx.arc(particle.x, particle.y, 3.5 * particle.life, 0, 7); ctx.fill(); } ctx.restore();
+    else { ctx.beginPath(); ctx.arc(particle.x, particle.y, Math.max(.1, 3.5 * particle.life), 0, 7); ctx.fill(); } ctx.restore();
   }
   particles = particles.filter(particle => particle.life > 0);
   for (const label of labels) { label.y -= .55; label.life -= .025; ctx.save(); ctx.globalAlpha = label.life; ctx.font = '900 18px Nunito, sans-serif'; ctx.textAlign = 'center'; ctx.lineWidth = 4; ctx.strokeStyle = '#fff'; ctx.strokeText(label.text, label.x, label.y); ctx.fillStyle = '#923f67'; ctx.fillText(label.text, label.x, label.y); ctx.restore(); }
