@@ -1,11 +1,16 @@
 // Network first, cache as a fallback: players always get the newest
 // version when online, and the game still opens offline.
-const CACHE = 'purrfect-pile-v6';
+const CACHE = 'purrfect-pile-v7';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './game.js',
+  './assets/js/cats.js',
+  './assets/js/audio.js',
+  './assets/js/sounds.js',
+  './assets/js/vendor/plinkfx-core.js',
+  './assets/js/vendor/planck.min.js',
   './manifest.webmanifest',
   './assets/fonts/baloo2.woff2',
   './assets/fonts/nunito.woff2',

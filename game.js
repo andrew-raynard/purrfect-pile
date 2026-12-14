@@ -1,47 +1,47 @@
-'use strict';
-
 /* ------------------------------------------------------------------ *
  * Purrfect Pile
- * Drop cats, merge matching pairs into bigger cats, keep the pile low.
+ * Drop cats into the box, merge matching pairs into bigger cats, and
+ * don't let a single cat fall out.
  *
- * The board is simulated in a fixed 400 x 494 "world" and scaled to fit
- * the screen, so the game plays the same on every device. Physics runs
- * on a fixed 60 Hz step, independent of the display's refresh rate.
+ * Physics: Planck.js (a JavaScript port of Box2D), loaded as a global
+ * from assets/js/vendor/planck.min.js. Each cat's hitbox is its round
+ * head plus its two ears, the same shapes that are drawn.
+ *
+ * The board is a fixed 400 x 494 "world" in pixels, scaled to fit the
+ * screen. Planck works in metres, so positions are divided by SCALE.
  * ------------------------------------------------------------------ */
+
+import { CATS, EAR, MAX_LEVEL, OUTLINE, TAU, drawCat, headRadius, sparkle } from './assets/js/cats.js';
+import { duckMusic, initAudio, setMusic, setSfx, sounds } from './assets/js/audio.js';
+
+const { World, Vec2, Circle, Polygon, Box } = globalThis.planck;
 
 // ---- Tuning --------------------------------------------------------
 
 const WORLD_W = 400;
 const WORLD_H = 494;
-const DROP_Y = 46;            // where the waiting cat hangs
-const DANGER_Y = 98;          // the line the pile must stay below
-const STEP_MS = 1000 / 60;    // physics step
-const GRAVITY = 0.24;
-const SOLVER_PASSES = 4;
-const DROP_COOLDOWN_MS = 480;
-const COMBO_WINDOW_MS = 1700;
+const SCALE = 30;              // pixels per metre
+const STEP = 1 / 60;           // physics step, seconds
+const GRAVITY = 42;            // m/s², a little snappier than real life
+
+const DROP_Y = 46;             // where the waiting cat hangs
+const DANGER_Y = 104;          // a settled cat above this line is trouble
+const BOX = { left: 64, right: 336, rim: 206, floor: 474, wall: 12 };
+
+const DROP_COOLDOWN = 0.55;    // seconds
+const CHAIN_WINDOW = 1.2;      // a merge this soon after making a cat counts as a chain
 const MAX_COMBO = 5;
-const DANGER_GRACE_MS = 2600; // how long the pile may poke over the line
-const SPAWN_WEIGHTS = [0.42, 0.33, 0.25];
+const DANGER_GRACE = 2.4;
+const SPILL_DELAY = 1.3;       // let a falling cat fall before the game-over card
+const SPAWN_WEIGHTS = [0.34, 0.28, 0.22, 0.16];
 const SUPERNOVA_POINTS = 1000;
 
-const OUTLINE = '#5b3146';
-const BLUSH = 'rgba(255, 128, 160, 0.45)';
+const MATERIAL = { density: 1, friction: 0.45, restitution: 0.12 };
 
-const CATS = [
-  { name: 'Kitten',     r: 17, points: 0,   fur: '#f6c27a', eye: '#3b2630' },
-  { name: 'Tabby',      r: 23, points: 10,  fur: '#e8975a', eye: '#3b2630' },
-  { name: 'Calico',     r: 29, points: 30,  fur: '#fff4e4', eye: '#3b2630' },
-  { name: 'Tuxedo',     r: 36, points: 60,  fur: '#423b4d', eye: '#d6ea6e' },
-  { name: 'Ragdoll',    r: 45, points: 100, fur: '#f6ecdf', eye: '#5aa8e6' },
-  { name: 'Maine Coon', r: 55, points: 150, fur: '#b4734e', eye: '#3b2630' },
-  { name: 'Chonky',     r: 66, points: 210, fur: '#e0a8c6', eye: '#3b2630' },
-  { name: 'Cloud Cat',  r: 79, points: 280, fur: '#d9f0ff', eye: '#35507a' },
-  { name: 'Cosmic Cat', r: 94, points: 360, fur: '#5b4fa8', eye: '#ffe37b' },
-];
-const MAX_LEVEL = CATS.length - 1;
+const STORAGE = { best: 'purrfect-best', seen: 'purrfect-seen', sound: 'purrfect-sound', music: 'purrfect-music' };
 
-const STORAGE = { best: 'purrfect-best', seen: 'purrfect-seen', sound: 'purrfect-sound' };
+const px = metres => metres * SCALE;
+const m = pixels => pixels / SCALE;
 
 // ---- DOM -----------------------------------------------------------
 
@@ -55,6 +55,7 @@ const ui = {
   ready: $('#ready'),
   paused: $('#paused'),
   gameOver: $('#gameOver'),
+  gameOverTitle: $('#gameOverTitle'),
   finalScore: $('#finalScore'),
   newBest: $('#newBest'),
   bestCat: $('#bestCat'),
@@ -62,6 +63,7 @@ const ui = {
   toast: $('#toast'),
   pauseButton: $('#pauseButton'),
   soundButton: $('#soundButton'),
+  musicButton: $('#musicButton'),
   comboPips: [...document.querySelectorAll('#comboPips i')],
   comboText: $('#comboText'),
   collectionList: $('#collectionList'),
@@ -84,7 +86,8 @@ function save(key, value) {
 // ---- State ---------------------------------------------------------
 
 const state = {
-  bodies: [],
+  world: null,
+  cats: [],
   particles: [],
   labels: [],
   score: 0,
@@ -95,331 +98,92 @@ const state = {
   aimX: WORLD_W / 2,
   started: false,
   paused: false,
-  over: false,
-  simTime: 0,
+  over: false,          // no more input
+  finished: false,      // game-over card is showing
+  overAt: 0,
+  time: 0,              // simulated seconds
   lastDrop: -Infinity,
   combo: 0,
   lastMerge: -Infinity,
-  dangerMs: 0,
+  danger: 0,
   shake: 0,
   sound: load(STORAGE.sound, true) !== false,
-  nextId: 1,
+  music: load(STORAGE.music, true) !== false,
 };
 
-// ---- Canvas sizing -------------------------------------------------
+// ---- Physics world -------------------------------------------------
 
-let scale = 1;
-let backdrop = null;
+function createWorld() {
+  const world = new World({ gravity: Vec2(0, GRAVITY) });
+  const box = world.createBody({ type: 'static' });
+  const { left, right, rim, floor, wall } = BOX;
+  const fixture = { friction: 0.6, restitution: 0.05 };
+  const rect = (x0, y0, x1, y1) => box.createFixture(
+    new Box(m(x1 - x0) / 2, m(y1 - y0) / 2, Vec2(m((x0 + x1) / 2), m((y0 + y1) / 2))), fixture);
+  rect(left - wall, rim, left, floor + wall);           // left wall
+  rect(right, rim, right + wall, floor + wall);         // right wall
+  rect(left - wall, floor, right + wall, floor + wall); // floor
+  // Rounded rims, so cats roll over the edge instead of snagging.
+  box.createFixture(new Circle(Vec2(m(left - wall / 2), m(rim)), m(wall / 2)), fixture);
+  box.createFixture(new Circle(Vec2(m(right + wall / 2), m(rim)), m(wall / 2)), fixture);
 
-function resize() {
-  const rect = canvas.getBoundingClientRect();
-  if (!rect.width) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
-  scale = rect.width / WORLD_W;
-  canvas.width = Math.round(rect.width * dpr);
-  canvas.height = Math.round(rect.width * (WORLD_H / WORLD_W) * dpr);
-  backdrop = paintBackdrop(canvas.width, canvas.height, dpr * scale);
-}
-
-function paintBackdrop(width, height, pixelScale) {
-  const layer = document.createElement('canvas');
-  layer.width = width; layer.height = height;
-  const g = layer.getContext('2d');
-  g.scale(pixelScale, pixelScale);
-
-  // Window sky above the line.
-  const sky = g.createLinearGradient(0, 0, 0, DANGER_Y);
-  sky.addColorStop(0, '#bfe6ff');
-  sky.addColorStop(1, '#e3f4ff');
-  g.fillStyle = sky;
-  g.fillRect(0, 0, WORLD_W, DANGER_Y);
-  g.fillStyle = 'rgba(255,255,255,.8)';
-  for (const [x, y, r] of [[52, 30, 9], [66, 26, 12], [80, 31, 8], [318, 54, 7], [330, 50, 10], [343, 55, 7]]) {
-    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-  }
-
-  // Cosy room below: warm wall with soft stripes.
-  g.fillStyle = '#fdecc4';
-  g.fillRect(0, DANGER_Y, WORLD_W, WORLD_H - DANGER_Y);
-  g.fillStyle = 'rgba(244, 170, 150, .13)';
-  for (let x = 12; x < WORLD_W; x += 40) g.fillRect(x, DANGER_Y, 16, WORLD_H - DANGER_Y);
-
-  // Little paw prints on the wall.
-  g.fillStyle = 'rgba(214, 128, 120, .12)';
-  for (const [x, y, a] of [[70, 200, -0.3], [96, 176, -0.2], [300, 300, 0.4], [326, 284, 0.3], [180, 400, 0.1]]) paw(g, x, y, 7, a);
-
-  // Floor cushion.
-  g.fillStyle = '#f4b7c9';
-  g.fillRect(0, WORLD_H - 8, WORLD_W, 8);
-  return layer;
-}
-
-function paw(g, x, y, s, angle) {
-  g.save(); g.translate(x, y); g.rotate(angle);
-  g.beginPath(); g.ellipse(0, s * 0.5, s, s * 0.8, 0, 0, Math.PI * 2); g.fill();
-  for (const [tx, ty] of [[-1.1, -0.7], [-0.4, -1.3], [0.4, -1.3], [1.1, -0.7]]) {
-    g.beginPath(); g.arc(tx * s, ty * s, s * 0.38, 0, Math.PI * 2); g.fill();
-  }
-  g.restore();
-}
-
-// ---- Cat drawing ---------------------------------------------------
-// Everything is drawn in units of the cat's radius, so the same art
-// works for the board, the previews and the collection.
-
-const TAU = Math.PI * 2;
-
-function drawCat(g, level, x, y, r, opts = {}) {
-  const cat = CATS[level];
-  const { angle = 0, squash = 0, face = 'normal', alpha = 1, silhouette = false } = opts;
-  g.save();
-  g.globalAlpha = alpha;
-  g.translate(x, y);
-  g.rotate(angle);
-  g.scale(r * (1 + squash), r * (1 - squash * 0.7));
-  g.lineJoin = 'round';
-  g.lineCap = 'round';
-  const line = Math.max(0.065, 1.6 / r);
-
-  const fur = silhouette ? '#f1cfdc' : cat.fur;
-  const stroke = silhouette ? '#d9a3b9' : OUTLINE;
-
-  // Ears sit behind the head so the outline never crosses the face.
-  for (const side of [-1, 1]) {
-    g.beginPath();
-    g.moveTo(side * 0.88, -0.28);
-    g.lineTo(side * 0.8, -1.06);
-    g.lineTo(side * 0.24, -0.86);
-    g.closePath();
-    g.fillStyle = earColour(level, side, fur, silhouette);
-    g.fill();
-    g.lineWidth = line; g.strokeStyle = stroke; g.stroke();
-    if (silhouette) continue;
-    g.beginPath();
-    g.moveTo(side * 0.74, -0.46);
-    g.lineTo(side * 0.72, -0.9);
-    g.lineTo(side * 0.38, -0.8);
-    g.closePath();
-    g.fillStyle = level === 8 ? '#7fe0d8' : '#f7a9bd';
-    g.fill();
-    if (level === 5) { // Maine Coon ear tufts
-      g.strokeStyle = '#7d4a33'; g.lineWidth = line * 0.8;
-      g.beginPath();
-      g.moveTo(side * 0.8, -1.04); g.lineTo(side * 0.86, -1.22);
-      g.moveTo(side * 0.78, -1.04); g.lineTo(side * 0.7, -1.2);
-      g.stroke();
-    }
-  }
-
-  // Fluffy outline for the cloud cat, round head for everyone else.
-  g.beginPath();
-  if (level === 7 && !silhouette) {
-    const puffs = 14;
-    for (let i = 0; i < puffs; i++) {
-      const a = (i / puffs) * TAU;
-      g.moveTo(Math.cos(a) * 0.86 + 0.16, Math.sin(a) * 0.86);
-      g.arc(Math.cos(a) * 0.86, Math.sin(a) * 0.86, 0.16, 0, TAU);
-    }
-    g.lineWidth = line; g.strokeStyle = stroke; g.stroke();
-    g.fillStyle = fur; g.fill();
-    g.beginPath(); g.arc(0, 0, 0.9, 0, TAU); g.fill();
-  } else {
-    g.arc(0, 0, 0.96, 0, TAU);
-    g.fillStyle = fur; g.fill();
-    if (level === 8 && !silhouette) {
-      const glow = g.createRadialGradient(-0.3, -0.4, 0.1, 0, 0, 1);
-      glow.addColorStop(0, '#8f7ddc'); glow.addColorStop(1, '#4a3d93');
-      g.fillStyle = glow; g.fill();
-    }
-    g.lineWidth = line; g.strokeStyle = stroke; g.stroke();
-  }
-
-  if (silhouette) {
-    g.fillStyle = '#d9a3b9';
-    g.font = '800 0.9px "Baloo 2", system-ui, sans-serif';
-    g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.fillText('?', 0, 0.08);
-    g.restore();
-    return;
-  }
-
-  // Markings, clipped to the head.
-  g.save();
-  g.beginPath(); g.arc(0, 0, 0.94, 0, TAU); g.clip();
-  drawMarkings(g, level, line);
-  g.restore();
-
-  drawFace(g, level, face, line);
-  g.restore();
-}
-
-function earColour(level, side, fur, silhouette) {
-  if (silhouette) return fur;
-  if (level === 2) return side < 0 ? '#f0a050' : '#4a3f48';
-  if (level === 4) return '#8c7468';
-  return fur;
-}
-
-function blob(g, x, y, rx, ry, colour, rotation = 0) {
-  g.fillStyle = colour;
-  g.beginPath(); g.ellipse(x, y, rx, ry, rotation, 0, TAU); g.fill();
-}
-
-function drawMarkings(g, level, line) {
-  switch (level) {
-    case 0: // Kitten: pale muzzle
-      blob(g, 0, 0.3, 0.42, 0.28, '#fde3b8');
-      break;
-    case 1: // Tabby: forehead and cheek stripes
-      blob(g, 0, 0.3, 0.4, 0.27, '#f8cf9f');
-      g.strokeStyle = '#b8612f'; g.lineWidth = line * 1.5;
-      g.beginPath();
-      for (const x of [-0.22, 0, 0.22]) { g.moveTo(x, -0.92); g.lineTo(x * 0.8, -0.58); }
-      for (const s of [-1, 1]) { g.moveTo(s * 0.98, -0.02); g.lineTo(s * 0.68, 0.02); g.moveTo(s * 0.98, 0.2); g.lineTo(s * 0.7, 0.2); }
-      g.stroke();
-      break;
-    case 2: // Calico: orange and black patches
-      blob(g, -0.6, -0.55, 0.55, 0.45, '#f0a050', 0.4);
-      blob(g, 0.62, -0.42, 0.4, 0.36, '#4a3f48', -0.3);
-      blob(g, 0.52, 0.78, 0.32, 0.2, '#f0a050', 0.3);
-      break;
-    case 3: // Tuxedo: white muzzle, blaze and bib
-      g.fillStyle = '#fbf3ea';
-      g.beginPath(); g.moveTo(-0.12, -0.3); g.lineTo(0.12, -0.3); g.lineTo(0.3, 0.2); g.lineTo(-0.3, 0.2); g.closePath(); g.fill();
-      blob(g, 0, 0.42, 0.56, 0.38, '#fbf3ea');
-      blob(g, 0, 0.98, 0.5, 0.32, '#fbf3ea');
-      break;
-    case 4: { // Ragdoll: soft colour-point mask
-      const mask = g.createRadialGradient(0, 0.05, 0.05, 0, 0.05, 0.75);
-      mask.addColorStop(0, 'rgba(140,116,104,.75)');
-      mask.addColorStop(0.55, 'rgba(140,116,104,.35)');
-      mask.addColorStop(1, 'rgba(140,116,104,0)');
-      g.fillStyle = mask; g.fillRect(-1, -1, 2, 2);
-      blob(g, 0, 0.36, 0.3, 0.2, '#fbf5ee');
-      break;
-    }
-    case 5: // Maine Coon: tabby "M" and a fluffy ruff
-      blob(g, 0, 0.36, 0.46, 0.3, '#e6b691');
-      g.strokeStyle = '#7d4a33'; g.lineWidth = line * 1.4;
-      g.beginPath(); g.moveTo(-0.3, -0.52); g.lineTo(-0.16, -0.78); g.lineTo(0, -0.58); g.lineTo(0.16, -0.78); g.lineTo(0.3, -0.52); g.stroke();
-      g.fillStyle = '#f0d0b4';
-      g.beginPath(); g.moveTo(-0.96, 0.4);
-      for (let i = 0; i <= 8; i++) { const x = -0.96 + i * 0.24; g.lineTo(x, i % 2 ? 0.62 : 0.86); }
-      g.lineTo(1, 1); g.lineTo(-1, 1); g.closePath(); g.fill();
-      break;
-    case 6: // Chonky: big belly-cheeks
-      blob(g, 0, 0.46, 0.62, 0.4, '#f4cfe1');
-      break;
-    case 7: // Cloud cat: soft highlights
-      blob(g, -0.36, -0.5, 0.26, 0.14, 'rgba(255,255,255,.9)', -0.3);
-      blob(g, 0.42, -0.58, 0.16, 0.09, 'rgba(255,255,255,.9)', 0.3);
-      blob(g, 0, 0.34, 0.44, 0.27, '#f2faff');
-      break;
-    case 8: { // Cosmic cat: stars
-      g.fillStyle = '#fff6c9';
-      for (const [x, y, s] of [[-0.6, -0.5, 0.05], [0.55, -0.62, 0.04], [0.7, 0.3, 0.05], [-0.72, 0.36, 0.035], [0.12, -0.78, 0.03], [-0.3, 0.72, 0.04], [0.42, 0.7, 0.03]]) {
-        g.beginPath(); g.arc(x, y, s, 0, TAU); g.fill();
+  world.on('post-solve', (contact, impulse) => {
+    const hit = impulse.normalImpulses[0] || 0;
+    for (const body of [contact.getFixtureA().getBody(), contact.getFixtureB().getBody()]) {
+      const cat = body.getUserData();
+      if (!cat) continue;
+      const dv = hit / body.getMass(); // change in speed, m/s
+      if (dv > 2.2) {
+        cat.squash = Math.min(0.14, dv * 0.012);
+        if (dv > 4) cat.squishUntil = state.time + 0.22;
+        sounds.land(dv);
       }
-      sparkle(g, -0.42, -0.72, 0.12, '#ffe37b');
-      sparkle(g, 0.66, -0.2, 0.09, '#ffffff');
-      blob(g, 0, 0.36, 0.38, 0.24, 'rgba(255,255,255,.14)');
-      break;
     }
-  }
+  });
+  return world;
 }
 
-function sparkle(g, x, y, s, colour) {
-  g.fillStyle = colour;
-  g.beginPath();
-  g.moveTo(x, y - s); g.quadraticCurveTo(x, y, x + s, y); g.quadraticCurveTo(x, y, x, y + s);
-  g.quadraticCurveTo(x, y, x - s, y); g.quadraticCurveTo(x, y, x, y - s);
-  g.fill();
-}
-
-function drawFace(g, level, face, line) {
-  const cat = CATS[level];
-  const dark = level === 3 || level === 8;
-  const featureInk = dark ? '#fbf3ea' : '#4a2a3a';
-  const eyeY = level === 6 ? 0.02 : -0.06;
-  const eyeX = 0.34;
-
-  // Blush
-  blob(g, -0.56, 0.2, 0.16, 0.09, BLUSH);
-  blob(g, 0.56, 0.2, 0.16, 0.09, BLUSH);
-
-  // Eyes
-  g.lineWidth = line * 1.3;
-  g.strokeStyle = featureInk;
-  if (face === 'happy') {
-    g.beginPath();
-    for (const s of [-1, 1]) { g.moveTo(s * eyeX - 0.12, eyeY + 0.04); g.quadraticCurveTo(s * eyeX, eyeY - 0.14, s * eyeX + 0.12, eyeY + 0.04); }
-    g.stroke();
-  } else if (face === 'squish') {
-    g.beginPath();
-    g.moveTo(-eyeX - 0.1, eyeY - 0.08); g.lineTo(-eyeX + 0.08, eyeY); g.lineTo(-eyeX - 0.1, eyeY + 0.08);
-    g.moveTo(eyeX + 0.1, eyeY - 0.08); g.lineTo(eyeX - 0.08, eyeY); g.lineTo(eyeX + 0.1, eyeY + 0.08);
-    g.stroke();
-  } else if (face === 'blink' || (face === 'normal' && level === 6)) {
-    // Chonky is permanently content.
-    g.beginPath();
-    for (const s of [-1, 1]) { g.moveTo(s * eyeX - 0.11, eyeY); g.quadraticCurveTo(s * eyeX, eyeY + 0.08, s * eyeX + 0.11, eyeY); }
-    g.stroke();
-  } else {
-    const size = face === 'worried' ? 0.15 : 0.12;
-    for (const s of [-1, 1]) {
-      blob(g, s * eyeX, eyeY, size, size * 1.12, cat.eye);
-      if (cat.eye !== '#3b2630') blob(g, s * eyeX, eyeY, size * 0.38, size * 0.95, '#2a1d26');
-      blob(g, s * eyeX + size * 0.35, eyeY - size * 0.4, size * 0.32, size * 0.32, '#ffffff');
-    }
+function addCat(level, x, y, vx = 0, vy = 0, angle = 0) {
+  const r = CATS[level].r;
+  const body = state.world.createBody({
+    type: 'dynamic',
+    position: Vec2(m(x), m(y)),
+    angle,
+    linearVelocity: Vec2(vx, vy),
+    linearDamping: 0.05,
+    angularDamping: 0.6,
+  });
+  body.createFixture(new Circle(m(r * headRadius(level))), MATERIAL);
+  for (const side of [-1, 1]) {
+    const ear = EAR.map(([ex, ey]) => Vec2(m(side * ex * r), m(ey * r)));
+    body.createFixture(new Polygon(ear), MATERIAL);
   }
-
-  // Nose
-  g.fillStyle = dark ? '#f7a9bd' : '#e07393';
-  g.beginPath(); g.moveTo(-0.07, 0.11); g.lineTo(0.07, 0.11); g.lineTo(0, 0.18); g.closePath(); g.fill();
-
-  // Mouth
-  g.strokeStyle = level === 3 ? '#4a2a3a' : featureInk;
-  g.lineWidth = line * 1.05;
-  g.beginPath();
-  if (face === 'worried') {
-    g.ellipse(0, 0.3, 0.06, 0.07, 0, 0, TAU);
-  } else {
-    g.moveTo(0, 0.18); g.quadraticCurveTo(-0.08, 0.3, -0.18, 0.22);
-    g.moveTo(0, 0.18); g.quadraticCurveTo(0.08, 0.3, 0.18, 0.22);
-  }
-  g.stroke();
-  if (level === 6) { // double chin
-    g.beginPath(); g.moveTo(-0.22, 0.52); g.quadraticCurveTo(0, 0.62, 0.22, 0.52); g.stroke();
-  }
-
-  // Whiskers
-  g.strokeStyle = dark ? 'rgba(255,255,255,.75)' : 'rgba(74,42,58,.55)';
-  g.lineWidth = line * 0.7;
-  g.beginPath();
-  for (const s of [-1, 1]) {
-    g.moveTo(s * 0.5, 0.14); g.lineTo(s * 1.02, 0.06);
-    g.moveTo(s * 0.5, 0.22); g.lineTo(s * 1.0, 0.26);
-  }
-  g.stroke();
-}
-
-// ---- Bodies --------------------------------------------------------
-
-function makeCat(level, x, y, vx = 0, vy = 0) {
-  return {
-    id: state.nextId++,
-    level, x, y, vx, vy,
-    r: CATS[level].r,
-    angle: 0,
+  const cat = {
+    body, level, r,
+    born: state.time,
     squash: 0,
-    born: state.simTime,
     happyUntil: 0,
     squishUntil: 0,
+    spilled: false,
     nextBlink: performance.now() + 1500 + Math.random() * 4000,
   };
+  body.setUserData(cat);
+  state.cats.push(cat);
+  return cat;
+}
+
+function removeCat(cat) {
+  state.world.destroyBody(cat.body);
+  state.cats = state.cats.filter(c => c !== cat);
+}
+
+function position(cat) {
+  const p = cat.body.getPosition();
+  return { x: px(p.x), y: px(p.y) };
 }
 
 function randomSpawnLevel() {
+  // Four sizes from the start, so a random drop rarely matches anything.
   let roll = Math.random();
   for (let i = 0; i < SPAWN_WEIGHTS.length; i++) {
     roll -= SPAWN_WEIGHTS[i];
@@ -428,125 +192,82 @@ function randomSpawnLevel() {
   return 0;
 }
 
-// ---- Physics -------------------------------------------------------
-
 function step() {
-  state.simTime += STEP_MS;
-  const bodies = state.bodies;
+  state.time += STEP;
+  state.world.step(STEP, 8, 3);
 
-  for (const b of bodies) {
-    b.vy += GRAVITY;
-    b.vx *= 0.995; b.vy *= 0.998;
-    b.x += b.vx; b.y += b.vy;
-    // Cats lean into their motion and settle back upright.
-    const lean = Math.max(-0.45, Math.min(0.45, b.vx * 0.09));
-    b.angle += (lean - b.angle) * 0.12;
-    b.squash *= 0.84;
-    if (b.x - b.r < 0) { b.x = b.r; if (b.vx < -1) bump(b, Math.abs(b.vx)); b.vx = -b.vx * 0.35; }
-    if (b.x + b.r > WORLD_W) { b.x = WORLD_W - b.r; if (b.vx > 1) bump(b, b.vx); b.vx = -b.vx * 0.35; }
-    if (b.y + b.r > WORLD_H) {
-      b.y = WORLD_H - b.r;
-      if (b.vy > 1.4) bump(b, b.vy);
-      b.vy = -b.vy * 0.25;
-      b.vx *= 0.9;
-    }
-  }
+  for (const cat of state.cats) cat.squash *= 0.85;
 
-  const merges = [];
+  // Merge every pair of matching cats that are touching.
   const merging = new Set();
-  for (let pass = 0; pass < SOLVER_PASSES; pass++) {
-    for (let i = 0; i < bodies.length; i++) {
-      const a = bodies[i];
-      if (merging.has(a)) continue;
-      for (let j = i + 1; j < bodies.length; j++) {
-        const b = bodies[j];
-        if (merging.has(b)) continue;
-        let dx = b.x - a.x, dy = b.y - a.y;
-        const min = a.r + b.r;
-        if (dx * dx + dy * dy >= min * min) continue;
-        const dist = Math.hypot(dx, dy) || 0.01;
-        if (a.level === b.level && state.simTime - Math.max(a.born, b.born) > 60) {
-          merges.push([a, b]); merging.add(a); merging.add(b);
-          break;
-        }
-        dx /= dist; dy /= dist;
-        const ma = a.r * a.r, mb = b.r * b.r, total = ma + mb;
-        const overlap = (min - dist) * 0.8;
-        a.x -= dx * overlap * (mb / total); a.y -= dy * overlap * (mb / total);
-        b.x += dx * overlap * (ma / total); b.y += dy * overlap * (ma / total);
-        if (pass > 0) continue;
-        const rel = (b.vx - a.vx) * dx + (b.vy - a.vy) * dy;
-        if (rel >= 0) continue;
-        const j0 = -(1.15 * rel) / (1 / ma + 1 / mb);
-        a.vx -= (j0 * dx) / ma; a.vy -= (j0 * dy) / ma;
-        b.vx += (j0 * dx) / mb; b.vy += (j0 * dy) / mb;
-        // A little friction so the pile doesn't slide around like marbles.
-        const tx = -dy, ty = dx;
-        const vt = (b.vx - a.vx) * tx + (b.vy - a.vy) * ty;
-        const jt = Math.max(-j0 * 0.15, Math.min(j0 * 0.15, -vt / (1 / ma + 1 / mb)));
-        a.vx -= (jt * tx) / ma; a.vy -= (jt * ty) / ma;
-        b.vx += (jt * tx) / mb; b.vy += (jt * ty) / mb;
-        if (-rel > 2.2) { bump(a, -rel); bump(b, -rel); }
-      }
-    }
+  const pairs = [];
+  for (let c = state.world.getContactList(); c; c = c.getNext()) {
+    if (!c.isTouching()) continue;
+    const a = c.getFixtureA().getBody().getUserData();
+    const b = c.getFixtureB().getBody().getUserData();
+    if (!a || !b || a === b || a.level !== b.level || a.spilled || b.spilled) continue;
+    if (merging.has(a) || merging.has(b)) continue;
+    if (state.time - Math.max(a.born, b.born) < 0.05) continue;
+    merging.add(a); merging.add(b);
+    pairs.push([a, b]);
   }
+  if (!state.over) for (const [a, b] of pairs) merge(a, b);
 
-  for (const [a, b] of merges) merge(a, b);
-  checkDanger();
-}
-
-function bump(b, speed) {
-  b.squash = Math.max(b.squash, Math.min(0.16, speed * 0.03));
-  if (speed > 3) b.squishUntil = state.simTime + 220;
-  sfx.bounce(speed);
+  if (state.combo && state.time - state.lastMerge > CHAIN_WINDOW) { state.combo = 0; updateCombo(); }
+  checkSpills();
+  if (!state.over) checkDanger();
 }
 
 function merge(a, b) {
-  state.bodies = state.bodies.filter(item => item !== a && item !== b);
   const level = a.level;
-  const ma = a.r * a.r, mb = b.r * b.r;
-  const x = (a.x * ma + b.x * mb) / (ma + mb);
-  const y = (a.y * ma + b.y * mb) / (ma + mb);
+  const pa = position(a), pb = position(b);
+  const ma = a.body.getMass(), mb = b.body.getMass();
+  const x = (pa.x * ma + pb.x * mb) / (ma + mb);
+  const y = (pa.y * ma + pb.y * mb) / (ma + mb);
+  const va = a.body.getLinearVelocity(), vb = b.body.getLinearVelocity();
+  const vx = (va.x * ma + vb.x * mb) / (ma + mb);
+  const vy = (va.y * ma + vb.y * mb) / (ma + mb);
+  const angle = (ma >= mb ? a : b).body.getAngle();
+  removeCat(a); removeCat(b);
 
-  const now = state.simTime;
-  state.combo = now - state.lastMerge < COMBO_WINDOW_MS ? Math.min(MAX_COMBO, state.combo + 1) : 1;
-  state.lastMerge = now;
+  // Zoomies only count real chain reactions: a freshly merged cat
+  // merging again. Lucky separate merges don't stack the multiplier.
+  const chained = [a, b].some(c => c.mergedAt !== undefined && state.time - c.mergedAt < CHAIN_WINDOW);
+  state.combo = chained ? Math.min(MAX_COMBO, state.combo + 1) : 1;
+  state.lastMerge = state.time;
 
-  if (level === MAX_LEVEL) {
-    supernova(x, y);
-    return;
-  }
+  if (level === MAX_LEVEL) { supernova(x, y); return; }
 
   const next = level + 1;
-  const cat = makeCat(next, x, y, (a.vx + b.vx) * 0.25, Math.min(0, (a.vy + b.vy) * 0.25) - 1.2);
-  cat.squash = 0.22;
-  cat.happyUntil = now + 800;
-  // Keep the new, bigger cat inside the walls.
-  cat.x = Math.max(cat.r, Math.min(WORLD_W - cat.r, cat.x));
-  cat.y = Math.min(WORLD_H - cat.r, cat.y);
-  state.bodies.push(cat);
+  const r = CATS[next].r;
+  // Keep the new, bigger cat inside the box's walls.
+  const cx = y > BOX.rim - r ? Math.max(BOX.left + r * 0.97, Math.min(BOX.right - r * 0.97, x)) : x;
+  const cat = addCat(next, cx, Math.min(BOX.floor - r, y), vx * 0.5, Math.min(vy * 0.5, 0) - 0.6, angle);
+  cat.squash = 0.2;
+  cat.happyUntil = state.time + 0.8;
+  cat.mergedAt = state.time;
 
   const gain = CATS[next].points * state.combo;
-  addScore(gain, x, y - cat.r * 0.6);
+  addScore(gain, x, y - r * 0.6);
   burst(x, y, CATS[next].fur, 14 + next * 3);
-  state.particles.push({ kind: 'ring', x, y, r: cat.r * 0.6, grow: cat.r * 1.4, life: 1, colour: '#ffffff' });
+  state.particles.push({ kind: 'ring', x, y, r: r * 0.6, grow: r * 1.4, life: 1, colour: '#ffffff' });
   if (next >= 5) state.shake = Math.max(state.shake, next - 3);
 
   discover(next);
   updateCombo();
-  if (state.combo > 1) announce(`${state.combo}x zoomies!`);
+  if (state.combo > 1) announce(`${state.combo}x chain!`);
   else if (next >= 4) announce(`${CATS[next].name}!`);
-  sfx.merge(next, state.combo);
+  sounds.merge(next, state.combo);
   navigator.vibrate?.(next >= 5 ? 25 : 10);
 }
 
 function supernova(x, y) {
-  const gain = SUPERNOVA_POINTS * state.combo;
-  addScore(gain, x, y);
-  for (const b of state.bodies) {
-    const dx = b.x - x, dy = b.y - y, d = Math.hypot(dx, dy) || 1;
-    const push = Math.max(0, 9 - d / 40);
-    b.vx += (dx / d) * push; b.vy += (dy / d) * push - 1;
+  addScore(SUPERNOVA_POINTS * state.combo, x, y);
+  for (const cat of state.cats) {
+    const p = position(cat);
+    const dx = p.x - x, dy = p.y - y, d = Math.hypot(dx, dy) || 1;
+    const push = Math.max(0, 1 - d / 260) * cat.body.getMass() * 9;
+    cat.body.applyLinearImpulse(Vec2((dx / d) * push, (dy / d) * push - push * 0.3), cat.body.getWorldCenter(), true);
   }
   burst(x, y, '#ffe37b', 60);
   burst(x, y, '#8f7ddc', 40);
@@ -554,15 +275,32 @@ function supernova(x, y) {
   state.shake = 9;
   updateCombo();
   announce('Supernova!');
-  sfx.supernova();
+  sounds.supernova();
   navigator.vibrate?.([30, 40, 60]);
 }
 
+// A cat that has gone over the side of the box is lost.
+function checkSpills() {
+  for (const cat of state.cats) {
+    if (cat.spilled) continue;
+    const { x, y } = position(cat);
+    const outside = x < BOX.left - BOX.wall || x > BOX.right + BOX.wall;
+    if ((outside && y > BOX.rim) || y - cat.r > WORLD_H) {
+      cat.spilled = true;
+      if (!state.over) loseGame('spill');
+    }
+  }
+}
+
 function checkDanger() {
-  const over = state.bodies.some(b =>
-    state.simTime - b.born > 900 && b.y - b.r < DANGER_Y && Math.abs(b.vy) < 1.5);
-  state.dangerMs = over ? state.dangerMs + STEP_MS : Math.max(0, state.dangerMs - STEP_MS * 3);
-  if (state.dangerMs >= DANGER_GRACE_MS) endGame();
+  const high = state.cats.some(cat => {
+    if (state.time - cat.born < 1 || cat.spilled) return false;
+    const { y } = position(cat);
+    return y - cat.r < DANGER_Y && cat.body.getLinearVelocity().length() < 1.5;
+  });
+  if (high && state.danger === 0) sounds.danger();
+  state.danger = high ? state.danger + STEP : Math.max(0, state.danger - STEP * 3);
+  if (state.danger >= DANGER_GRACE) loseGame('stack');
 }
 
 // ---- Scoring, combos, collection -----------------------------------
@@ -589,7 +327,10 @@ function discover(level) {
   state.seen = level;
   save(STORAGE.seen, level);
   renderCollection(level);
-  if (level >= 2) setTimeout(() => announce(`New cat: ${CATS[level].name}!`), 700);
+  if (level >= 2) {
+    setTimeout(() => announce(`New cat: ${CATS[level].name}!`), 700);
+    sounds.discover();
+  }
 }
 
 function renderCollection(highlight = -1) {
@@ -602,7 +343,7 @@ function renderCollection(highlight = -1) {
       item.tabIndex = 0;
       const show = () => {
         ui.collectionName.textContent = level <= state.seen
-          ? `${cat.name}: made from two ${level ? CATS[level - 1].name + 's' : 'nothing, it drops in'}${level === MAX_LEVEL ? '. Merge two for a supernova.' : '.'}`
+          ? `${cat.name}: ${level ? `made from two ${CATS[level - 1].name}s` : 'drops in'}${level === MAX_LEVEL ? '. Merge two for a supernova.' : '.'}`
           : 'Not discovered yet. Keep merging!';
       };
       item.addEventListener('pointerenter', show);
@@ -613,15 +354,12 @@ function renderCollection(highlight = -1) {
   }
   [...ui.collectionList.children].forEach((item, level) => {
     const known = level <= state.seen;
-    const art = item.firstChild;
-    const g = art.getContext('2d');
+    const g = item.firstChild.getContext('2d');
     g.clearRect(0, 0, 96, 96);
     drawCat(g, level, 48, 54, 34, { silhouette: !known, face: level === highlight ? 'happy' : 'normal' });
     item.classList.toggle('known', known);
     item.setAttribute('aria-label', known ? CATS[level].name : 'Undiscovered cat');
-    if (level === highlight) {
-      item.classList.remove('new'); void item.offsetWidth; item.classList.add('new');
-    }
+    if (level === highlight) { item.classList.remove('new'); void item.offsetWidth; item.classList.add('new'); }
   });
   ui.collectionCount.textContent = `${state.seen + 1} / ${CATS.length}`;
 }
@@ -652,103 +390,43 @@ function announce(message) {
   toastTimer = setTimeout(() => ui.toast.classList.remove('show'), 1300);
 }
 
-// ---- Sound ---------------------------------------------------------
-// Tiny synthesised sounds: no audio files to download.
-
-const sfx = (() => {
-  let audio = null;
-  let lastBounce = 0;
-
-  function context() {
-    if (!state.sound) return null;
-    try {
-      audio ||= new (window.AudioContext || window.webkitAudioContext)();
-      if (audio.state === 'suspended') audio.resume();
-      return audio;
-    } catch { return null; }
-  }
-
-  function voice({ type = 'sine', from, to = from, peak = to, at = 0, length = 0.12, volume = 0.05, vibrato = 0 }) {
-    const a = context(); if (!a) return;
-    const t = a.currentTime + at;
-    const osc = a.createOscillator();
-    const gain = a.createGain();
-    const filter = a.createBiquadFilter();
-    filter.type = 'lowpass'; filter.frequency.value = 3200;
-    osc.type = type;
-    osc.frequency.setValueAtTime(from, t);
-    osc.frequency.exponentialRampToValueAtTime(peak, t + length * 0.35);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(30, to), t + length);
-    if (vibrato) {
-      const lfo = a.createOscillator(), depth = a.createGain();
-      lfo.frequency.value = 28; depth.gain.value = vibrato;
-      lfo.connect(depth).connect(osc.frequency); lfo.start(t); lfo.stop(t + length);
-    }
-    gain.gain.setValueAtTime(0.0001, t);
-    gain.gain.exponentialRampToValueAtTime(volume, t + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + length);
-    osc.connect(filter).connect(gain).connect(a.destination);
-    osc.start(t); osc.stop(t + length + 0.02);
-  }
-
-  const PENTATONIC = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21];
-  const note = semis => 523.25 * 2 ** (semis / 12);
-
-  return {
-    unlock: context,
-    drop() { voice({ type: 'sine', from: 620, to: 300, length: 0.08, volume: 0.05 }); },
-    bounce(speed) {
-      const now = performance.now();
-      if (now - lastBounce < 90) return;
-      lastBounce = now;
-      voice({ type: 'sine', from: 160, to: 90, length: 0.06, volume: Math.min(0.035, 0.006 * speed) });
-    },
-    merge(level, combo) {
-      // A little "mew": bigger cats have deeper voices.
-      const base = 980 - level * 62;
-      voice({ type: 'triangle', from: base * 0.82, peak: base * 1.18, to: base * 0.72, length: 0.26, volume: 0.05, vibrato: 10 });
-      if (combo > 1) voice({ type: 'sine', from: note(PENTATONIC[Math.min(9, combo + 2)]), length: 0.18, at: 0.08, volume: 0.03 });
-    },
-    supernova() {
-      [0, 4, 7, 12, 16, 19].forEach((s, i) => voice({ type: 'triangle', from: note(s), length: 0.3, at: i * 0.06, volume: 0.04 }));
-    },
-    gameOver() {
-      [0, 1, 2].forEach(i => voice({ type: 'triangle', from: 620 - i * 120, peak: 680 - i * 120, to: 420 - i * 110, length: 0.32, at: i * 0.22, volume: 0.045, vibrato: 8 }));
-    },
-  };
-})();
-
 // ---- Game flow -----------------------------------------------------
 
+function canDrop() {
+  return !state.over && !state.paused && state.time - state.lastDrop >= DROP_COOLDOWN;
+}
+
 function drop() {
-  if (state.over || state.paused) return;
-  if (state.simTime - state.lastDrop < DROP_COOLDOWN_MS) return;
+  if (!canDrop()) return;
   if (!state.started) {
     state.started = true;
     ui.ready.classList.add('gone');
   }
   const r = CATS[state.next].r;
   const x = clampAim(state.aimX, state.next);
-  state.bodies.push(makeCat(state.next, x, DROP_Y, 0, 1.5));
+  addCat(state.next, x, DROP_Y, 0, 2, (Math.random() - 0.5) * 0.1);
   state.particles.push({ kind: 'ring', x, y: DROP_Y, r: r * 0.6, grow: r * 1.2, life: 0.7, colour: '#ffffff' });
-  state.lastDrop = state.simTime;
+  state.lastDrop = state.time;
   state.next = randomSpawnLevel();
   drawNextPreview();
-  sfx.drop();
+  sounds.drop();
 }
 
+// You can only aim over the box.
 function clampAim(x, level) {
   const r = CATS[level].r;
-  return Math.max(r + 2, Math.min(WORLD_W - r - 2, x));
+  return Math.max(BOX.left + r + 1, Math.min(BOX.right - r - 1, x));
 }
 
 function reset() {
   Object.assign(state, {
-    bodies: [], particles: [], labels: [],
-    score: 0, runBest: 0, combo: 0, lastMerge: -Infinity, dangerMs: 0, shake: 0,
-    started: false, paused: false, over: false, simTime: 0, lastDrop: -Infinity,
-    next: randomSpawnLevel(), aimX: WORLD_W / 2,
+    world: createWorld(),
+    cats: [], particles: [], labels: [],
+    score: 0, runBest: 0, combo: 0, lastMerge: -Infinity, danger: 0, shake: 0,
+    started: false, paused: false, over: false, finished: false, overAt: 0,
+    time: 0, lastDrop: -Infinity, aimX: WORLD_W / 2,
   });
+  state.next = randomSpawnLevel();
   ui.score.textContent = '0';
   ui.gameOver.classList.add('hidden');
   ui.paused.classList.add('hidden');
@@ -756,12 +434,22 @@ function reset() {
   updateCombo();
   drawNextPreview();
   updatePauseButton();
+  duckMusic(false);
 }
 
-function endGame() {
+function loseGame(reason) {
   if (state.over) return;
   state.over = true;
+  state.overAt = state.time;
+  state.reason = reason;
+  if (reason === 'spill') { sounds.spill(); announce('A cat fell out!'); }
+  navigator.vibrate?.(80);
+}
+
+function showGameOver() {
+  state.finished = true;
   const isBest = state.score > 0 && state.score >= state.best;
+  ui.gameOverTitle.textContent = state.reason === 'spill' ? 'A cat fell out of the box' : 'The pile got too floofy';
   ui.finalScore.textContent = state.score.toLocaleString();
   ui.newBest.classList.toggle('hidden', !isBest);
   ui.bestCatName.textContent = CATS[state.runBest].name;
@@ -769,17 +457,19 @@ function endGame() {
   g.clearRect(0, 0, 80, 80);
   drawCat(g, state.runBest, 40, 45, 28, { face: 'happy' });
   ui.gameOver.classList.remove('hidden');
-  sfx.gameOver();
-  navigator.vibrate?.(80);
+  if (isBest) sounds.highscore(); else sounds.gameOver();
+  duckMusic(true);
   setTimeout(() => $('#restartButton').focus({ preventScroll: true }), 50);
 }
 
 function setPaused(paused) {
-  if (state.over || (!state.started && paused)) return;
+  if (state.over || state.paused === paused || (!state.started && paused)) return;
   state.paused = paused;
   ui.paused.classList.toggle('hidden', !paused);
   updatePauseButton();
-  if (paused) setTimeout(() => $('#resumeButton').focus({ preventScroll: true }), 50);
+  duckMusic(paused);
+  if (paused) { sounds.pause(); setTimeout(() => $('#resumeButton').focus({ preventScroll: true }), 50); }
+  else sounds.resume();
 }
 
 function updatePauseButton() {
@@ -789,9 +479,19 @@ function updatePauseButton() {
 function setSound(on) {
   state.sound = on;
   save(STORAGE.sound, on);
+  setSfx(on);
   ui.soundButton.setAttribute('aria-pressed', String(on));
-  ui.soundButton.setAttribute('aria-label', on ? 'Mute sound' : 'Turn sound on');
+  ui.soundButton.setAttribute('aria-label', on ? 'Turn sound effects off' : 'Turn sound effects on');
   ui.soundButton.classList.toggle('muted', !on);
+}
+
+function setMusicOn(on) {
+  state.music = on;
+  save(STORAGE.music, on);
+  setMusic(on);
+  ui.musicButton.setAttribute('aria-pressed', String(on));
+  ui.musicButton.setAttribute('aria-label', on ? 'Turn music off' : 'Turn music on');
+  ui.musicButton.classList.toggle('muted', !on);
 }
 
 async function shareScore() {
@@ -805,11 +505,87 @@ async function shareScore() {
 
 // ---- Rendering -----------------------------------------------------
 
+let backdrop = null;
+
+function resize() {
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.width * (WORLD_H / WORLD_W) * dpr);
+  backdrop = paintBackdrop(canvas.width, canvas.height, canvas.width / WORLD_W);
+}
+
+function paintBackdrop(width, height, pixelScale) {
+  const layer = document.createElement('canvas');
+  layer.width = width; layer.height = height;
+  const g = layer.getContext('2d');
+  g.scale(pixelScale, pixelScale);
+
+  // A window with sky at the top.
+  const sky = g.createLinearGradient(0, 0, 0, DANGER_Y);
+  sky.addColorStop(0, '#bfe6ff');
+  sky.addColorStop(1, '#e3f4ff');
+  g.fillStyle = sky;
+  g.fillRect(0, 0, WORLD_W, DANGER_Y);
+  g.fillStyle = 'rgba(255,255,255,.8)';
+  for (const [x, y, r] of [[52, 30, 9], [66, 26, 12], [80, 31, 8], [318, 54, 7], [330, 50, 10], [343, 55, 7]]) {
+    g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+  }
+
+  // Cosy striped wallpaper.
+  g.fillStyle = '#fdecc4';
+  g.fillRect(0, DANGER_Y, WORLD_W, WORLD_H - DANGER_Y);
+  g.fillStyle = 'rgba(244, 170, 150, .13)';
+  for (let x = 12; x < WORLD_W; x += 40) g.fillRect(x, DANGER_Y, 16, WORLD_H - DANGER_Y);
+  g.fillStyle = 'rgba(214, 128, 120, .12)';
+  for (const [x, y, a] of [[22, 250, -0.3], [30, 300, -0.2], [376, 330, 0.4], [370, 380, 0.3]]) paw(g, x, y, 6, a);
+
+  // Inside of the cardboard box.
+  const inside = g.createLinearGradient(0, BOX.rim, 0, BOX.floor);
+  inside.addColorStop(0, '#e9b97f');
+  inside.addColorStop(1, '#d9a467');
+  g.fillStyle = inside;
+  g.fillRect(BOX.left, BOX.rim, BOX.right - BOX.left, BOX.floor - BOX.rim);
+  g.fillStyle = 'rgba(150, 90, 40, .08)';
+  for (let y = BOX.rim + 14; y < BOX.floor; y += 14) g.fillRect(BOX.left, y, BOX.right - BOX.left, 2);
+  return layer;
+}
+
+function paw(g, x, y, s, angle) {
+  g.save(); g.translate(x, y); g.rotate(angle);
+  g.beginPath(); g.ellipse(0, s * 0.5, s, s * 0.8, 0, 0, TAU); g.fill();
+  for (const [tx, ty] of [[-1.1, -0.7], [-0.4, -1.3], [0.4, -1.3], [1.1, -0.7]]) {
+    g.beginPath(); g.arc(tx * s, ty * s, s * 0.38, 0, TAU); g.fill();
+  }
+  g.restore();
+}
+
+// The box's walls are drawn over the cats, so edges stay crisp.
+function drawBoxWalls(g) {
+  const { left, right, rim, floor, wall } = BOX;
+  g.save();
+  g.fillStyle = '#c98b4f';
+  g.strokeStyle = OUTLINE;
+  g.lineWidth = 2.5;
+  g.lineJoin = 'round';
+  const panel = (x, y, w, h) => {
+    g.beginPath(); g.roundRect(x, y, w, h, wall / 2); g.fill(); g.stroke();
+  };
+  panel(left - wall, rim - wall / 2, wall, floor - rim + wall * 1.5);
+  panel(right, rim - wall / 2, wall, floor - rim + wall * 1.5);
+  panel(left - wall, floor, right - left + wall * 2, wall + 4);
+  // Packing tape and a "fragile" paw stamp on the front.
+  g.fillStyle = 'rgba(255, 236, 190, .55)';
+  g.fillRect((left + right) / 2 - 18, floor + 1, 36, wall + 2);
+  g.restore();
+}
+
 function drawNextPreview() {
   const g = ui.next.getContext('2d');
   const size = ui.next.width;
   g.clearRect(0, 0, size, size);
-  drawCat(g, state.next, size / 2, size * 0.56, size * (0.24 + state.next * 0.05));
+  drawCat(g, state.next, size / 2, size * 0.56, size * (0.22 + state.next * 0.045));
 }
 
 function render(now, dt) {
@@ -824,17 +600,16 @@ function render(now, dt) {
   if (state.shake > 0.05 && motion) {
     sx = (Math.random() - 0.5) * state.shake; sy = (Math.random() - 0.5) * state.shake;
   }
-  state.shake *= Math.pow(0.86, dt / STEP_MS);
+  state.shake *= Math.pow(0.86, dt * 60);
   g.setTransform(pixel, 0, 0, pixel, sx * pixel, sy * pixel);
 
   drawDangerLine(g, now);
 
   // Aim guide and the waiting cat.
-  const playing = !state.over && !state.paused;
-  if (playing) {
+  if (!state.over && !state.paused) {
     const x = clampAim(state.aimX, state.next);
     const r = CATS[state.next].r;
-    const ready = Math.min(1, (state.simTime - state.lastDrop) / DROP_COOLDOWN_MS);
+    const ready = Math.min(1, (state.time - state.lastDrop) / DROP_COOLDOWN);
     g.save();
     g.globalAlpha = 0.5 * ready;
     g.strokeStyle = OUTLINE; g.lineWidth = 2; g.setLineDash([2, 8]); g.lineCap = 'round';
@@ -844,40 +619,44 @@ function render(now, dt) {
     drawCat(g, state.next, x, DROP_Y + bob - (1 - ready) * 18, r, { alpha: 0.35 + 0.65 * ready, angle: motion ? Math.sin(now / 500) * 0.06 : 0 });
   }
 
-  const worried = state.dangerMs > 0;
-  for (const b of state.bodies) {
+  const worried = state.danger > 0 || state.over;
+  for (const cat of state.cats) {
+    const { x, y } = position(cat);
     let face = 'normal';
-    if (b.happyUntil > state.simTime) face = 'happy';
-    else if (b.squishUntil > state.simTime) face = 'squish';
+    if (cat.spilled) face = 'squish';
+    else if (cat.happyUntil > state.time) face = 'happy';
+    else if (cat.squishUntil > state.time) face = 'squish';
     else if (worried) face = 'worried';
-    else if (now > b.nextBlink) {
+    else if (now > cat.nextBlink) {
       face = 'blink';
-      if (now > b.nextBlink + 140) b.nextBlink = now + 2200 + Math.random() * 4500;
+      if (now > cat.nextBlink + 140) cat.nextBlink = now + 2200 + Math.random() * 4500;
     }
-    if (state.over) face = 'worried';
-    drawCat(g, b.level, b.x, b.y, b.r, { angle: b.angle, squash: b.squash, face });
+    drawCat(g, cat.level, x, y, cat.r, { angle: cat.body.getAngle(), squash: cat.squash, face });
   }
 
+  drawBoxWalls(g);
   drawParticles(g, dt);
   drawLabels(g, dt);
 }
 
+// Where a cat dropped at x would first touch the pile (heads only).
 function landingY(x, r) {
-  let y = WORLD_H;
-  for (const b of state.bodies) {
-    const dx = Math.abs(b.x - x);
-    if (dx < b.r + r) y = Math.min(y, b.y - Math.sqrt(Math.max(0, (b.r + r) ** 2 - dx * dx)));
+  let y = BOX.floor - r;
+  for (const cat of state.cats) {
+    const p = position(cat);
+    const dx = Math.abs(p.x - x);
+    if (dx < cat.r + r) y = Math.min(y, p.y - Math.sqrt(Math.max(0, (cat.r + r) ** 2 - dx * dx)));
   }
   return Math.max(DROP_Y + r + 4, y);
 }
 
 function drawDangerLine(g, now) {
-  const danger = Math.min(1, state.dangerMs / DANGER_GRACE_MS);
+  const danger = Math.min(1, state.danger / DANGER_GRACE);
   g.save();
   g.lineWidth = 3;
   g.setLineDash([10, 8]);
   g.lineDashOffset = -now / 40;
-  g.strokeStyle = danger > 0 ? `rgba(226, 64, 100, ${0.6 + 0.4 * Math.abs(Math.sin(now / 120))})` : 'rgba(163, 68, 107, .45)';
+  g.strokeStyle = danger > 0 ? `rgba(226, 64, 100, ${0.6 + 0.4 * Math.abs(Math.sin(now / 120))})` : 'rgba(163, 68, 107, .4)';
   g.beginPath(); g.moveTo(0, DANGER_Y); g.lineTo(WORLD_W, DANGER_Y); g.stroke();
   if (danger > 0) {
     g.setLineDash([]);
@@ -888,7 +667,7 @@ function drawDangerLine(g, now) {
 }
 
 function drawParticles(g, dt) {
-  const k = dt / STEP_MS;
+  const k = dt * 60;
   for (const p of state.particles) {
     g.save();
     g.globalAlpha = Math.max(0, p.life);
@@ -909,7 +688,7 @@ function drawParticles(g, dt) {
 }
 
 function drawLabels(g, dt) {
-  const k = dt / STEP_MS;
+  const k = dt * 60;
   g.save();
   g.font = '800 20px "Baloo 2", system-ui, sans-serif';
   g.textAlign = 'center';
@@ -925,22 +704,27 @@ function drawLabels(g, dt) {
 }
 
 // ---- Main loop -----------------------------------------------------
+// Physics runs on a fixed 60 Hz step, whatever the screen's refresh rate.
 
 const keys = new Set();
 let last = performance.now();
 let accumulator = 0;
 
 function frame(now) {
-  const dt = Math.min(100, now - last);
+  const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
-  if (!state.over && !state.paused) {
-    if (keys.has('left')) state.aimX -= 0.32 * dt;
-    if (keys.has('right')) state.aimX += 0.32 * dt;
-    state.aimX = clampAim(state.aimX, state.next);
+  const simulating = !state.paused && !state.finished;
+  if (simulating) {
+    if (!state.over) {
+      if (keys.has('left')) state.aimX -= 320 * dt;
+      if (keys.has('right')) state.aimX += 320 * dt;
+      state.aimX = clampAim(state.aimX, state.next);
+    }
     accumulator += dt;
     let steps = 0;
-    while (accumulator >= STEP_MS && steps < 6) { step(); accumulator -= STEP_MS; steps++; }
+    while (accumulator >= STEP && steps < 6) { step(); accumulator -= STEP; steps++; }
     if (steps === 6) accumulator = 0;
+    if (state.over && state.time - state.overAt > (state.reason === 'spill' ? SPILL_DELAY : 0.3)) showGameOver();
   }
   render(now, state.paused ? 0 : dt);
   requestAnimationFrame(frame);
@@ -958,7 +742,6 @@ function aimFromPointer(event) {
 canvas.addEventListener('pointerdown', event => {
   if (state.over || state.paused) return;
   event.preventDefault();
-  sfx.unlock();
   aiming = true;
   canvas.setPointerCapture?.(event.pointerId);
   aimFromPointer(event);
@@ -980,11 +763,10 @@ window.addEventListener('keydown', event => {
   const key = event.key.toLowerCase();
   if (key === 'arrowleft' || key === 'a') { keys.add('left'); event.preventDefault(); }
   else if (key === 'arrowright' || key === 'd') { keys.add('right'); event.preventDefault(); }
-  else if ((key === ' ' || key === 'enter' || key === 'arrowdown' || key === 's') && !event.repeat) {
-    event.preventDefault(); sfx.unlock(); drop();
-  }
+  else if ((key === ' ' || key === 'enter' || key === 'arrowdown' || key === 's') && !event.repeat) { event.preventDefault(); drop(); }
   else if (key === 'p' || key === 'escape') setPaused(!state.paused);
   else if (key === 'm') setSound(!state.sound);
+  else if (key === 'n') setMusicOn(!state.music);
   else if (key === 'r') {
     if (state.over || !state.started || performance.now() < restartArmedUntil) reset();
     else { restartArmedUntil = performance.now() + 1800; announce('Press R again to restart'); }
@@ -1001,12 +783,14 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden && state.started) setPaused(true);
 });
 
-$('#restartButton').addEventListener('click', reset);
-$('#startOverButton').addEventListener('click', reset);
+const click = handler => () => { sounds.click(); handler(); };
+$('#restartButton').addEventListener('click', click(reset));
+$('#startOverButton').addEventListener('click', click(reset));
 $('#resumeButton').addEventListener('click', () => setPaused(false));
-$('#shareButton').addEventListener('click', shareScore);
+$('#shareButton').addEventListener('click', click(shareScore));
 ui.pauseButton.addEventListener('click', () => setPaused(!state.paused));
-ui.soundButton.addEventListener('click', () => { setSound(!state.sound); sfx.unlock(); });
+ui.soundButton.addEventListener('click', () => setSound(!state.sound));
+ui.musicButton.addEventListener('click', () => setMusicOn(!state.music));
 
 // ---- Start ---------------------------------------------------------
 
@@ -1017,16 +801,27 @@ function drawLogo() {
   drawCat(g, 0, 44, 50, 34, { face: 'happy', angle: -0.12 });
 }
 
+initAudio({ sound: state.sound, music: state.music });
 new ResizeObserver(resize).observe(canvas);
 resize();
 ui.best.textContent = state.best.toLocaleString();
 setSound(state.sound);
+ui.musicButton.classList.toggle('muted', !state.music);
+ui.musicButton.setAttribute('aria-pressed', String(state.music));
 reset();
 renderCollection();
 drawLogo();
-// Redraw text-bearing canvases once the bundled fonts arrive.
 document.fonts?.ready.then(() => { renderCollection(); drawLogo(); });
 requestAnimationFrame(frame);
+
+// A small hook for automated tests and the curious.
+window.purrfect = {
+  state, addCat, drawCat, loseGame,
+  dropAt(x) { state.aimX = x; drop(); },
+  simulate(seconds) { for (let t = 0; t < seconds && !state.finished; t += STEP) { step(); if (state.over && state.time - state.overAt > SPILL_DELAY) showGameOver(); } },
+  catsInfo: () => state.cats.map(c => ({ level: c.level, r: c.r, ...position(c) })),
+  box: BOX,
+};
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('./service-worker.js').catch(() => {});
