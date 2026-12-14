@@ -14,6 +14,8 @@
     <link rel="apple-touch-icon" href="./assets/icons/apple-touch-icon.png" />
     <link rel="preload" href="./assets/fonts/baloo2.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="./assets/fonts/nunito.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="modulepreload" href="./assets/js/cats.js" />
+    <link rel="modulepreload" href="./assets/js/audio.js" />
     <title>Purrfect Pile</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
@@ -31,7 +33,10 @@
           <button id="pauseButton" class="icon-button" type="button" aria-label="Pause" title="Pause (P)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1.5" /><rect x="14" y="5" width="4" height="14" rx="1.5" /></svg>
           </button>
-          <button id="soundButton" class="icon-button" type="button" aria-label="Mute sound" aria-pressed="true" title="Sound (M)">
+          <button id="musicButton" class="icon-button" type="button" aria-label="Turn music off" aria-pressed="true" title="Music (N)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17.5V6l10-2v11.5" class="line" /><circle cx="6.5" cy="17.5" r="2.5" /><circle cx="16.5" cy="15.5" r="2.5" /><path class="mute" d="M4 4l16 16" /></svg>
+          </button>
+          <button id="soundButton" class="icon-button" type="button" aria-label="Mute sound" aria-pressed="true" title="Sound effects (M)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path class="wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" /><path class="mute" d="M16 9.5l5 5M21 9.5l-5 5" /></svg>
           </button>
         </div>
@@ -48,7 +53,7 @@
         <div id="toast" class="toast" aria-live="polite"></div>
         <div id="ready" class="overlay ready">
           <strong>Drag to aim, let go to drop</strong>
-          <span>Match two cats to make a bigger one. Keep the pile under the line.</span>
+          <span>Match two cats to make a bigger one. If a cat falls out of the box, it’s game over.</span>
         </div>
         <div id="paused" class="overlay card-overlay hidden">
           <div class="card">
@@ -77,7 +82,7 @@
       </section>
 
       <div class="combo" aria-live="off">
-        <span class="combo-label">Zoomies</span>
+        <span class="combo-label">Chain</span>
         <div id="comboPips" class="combo-pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
         <span id="comboText" class="combo-text">ready to pounce</span>
       </div>
@@ -92,10 +97,11 @@
       </section>
 
       <footer class="hint">
-        <span>Drag and release to drop</span>
-        <span class="keys">Keyboard: <kbd>←</kbd><kbd>→</kbd> aim · <kbd>Space</kbd> drop · <kbd>P</kbd> pause · <kbd>R</kbd> restart</span>
+        <span>Drag and release to drop. Don’t let a cat fall out of the box.</span>
+        <span class="keys">Keyboard: <kbd>←</kbd><kbd>→</kbd> aim · <kbd>Space</kbd> drop · <kbd>P</kbd> pause · <kbd>M</kbd> sounds · <kbd>N</kbd> music · <kbd>R</kbd> restart</span>
       </footer>
     </main>
-    <script src="./game.js"></script>
+    <script src="./assets/js/vendor/planck.min.js"></script>
+    <script type="module" src="./game.js"></script>
   </body>
 </html>
