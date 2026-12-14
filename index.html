@@ -2,39 +2,99 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <meta name="theme-color" content="#f8b6cf" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="Purrfect Pile: drop tiny cats, merge matching ones into bigger floofs, and keep the pile below the line." />
+    <meta name="theme-color" content="#ffd3e3" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="Purrfect Pile" />
     <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./assets/icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./assets/icons/apple-touch-icon.png" />
+    <link rel="preload" href="./assets/fonts/baloo2.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./assets/fonts/nunito.woff2" as="font" type="font/woff2" crossorigin />
     <title>Purrfect Pile</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <main class="game-shell">
-      <header>
-        <div class="brand"><span class="paw">✦</span><div><h1>Purrfect Pile</h1><p>merge tiny cats. make big floofs.</p></div></div>
-        <button id="soundButton" class="icon-button" aria-label="Toggle sound">♫</button>
+      <header class="top-bar">
+        <div class="brand">
+          <canvas id="logo" class="logo" width="88" height="88" aria-hidden="true"></canvas>
+          <div>
+            <h1>Purrfect Pile</h1>
+            <p>merge tiny cats. make big floofs.</p>
+          </div>
+        </div>
+        <div class="controls">
+          <button id="pauseButton" class="icon-button" type="button" aria-label="Pause" title="Pause (P)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1.5" /><rect x="14" y="5" width="4" height="14" rx="1.5" /></svg>
+          </button>
+          <button id="soundButton" class="icon-button" type="button" aria-label="Mute sound" aria-pressed="true" title="Sound (M)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path class="wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" /><path class="mute" d="M16 9.5l5 5M21 9.5l-5 5" /></svg>
+          </button>
+        </div>
       </header>
+
       <section class="stats" aria-label="Game stats">
-        <div><span>SCORE</span><strong id="score">0</strong></div>
-        <div><span>BEST</span><strong id="best">0</strong></div>
-        <div class="next-card"><span>NEXT KITTY</span><canvas id="nextPreview" width="58" height="58"></canvas></div>
+        <div class="stat"><span>Score</span><strong id="score">0</strong></div>
+        <div class="stat"><span>Best</span><strong id="best">0</strong></div>
+        <div class="stat next-card"><span>Next</span><canvas id="nextPreview" width="116" height="116" aria-label="Next cat"></canvas></div>
       </section>
-      <section id="boardWrap" class="board-wrap" aria-label="Cats Merge game board">
-        <canvas id="game" aria-label="Tap or click to drop the next cat"></canvas>
-        <div id="ready" class="ready"><span>♡</span><strong>Tap to drop your first kitty!</strong></div>
-        <div id="gameOver" class="game-over hidden"><div class="game-over-card"><span>☁</span><h2>The pile got too floofy!</h2><p>Score <b id="finalScore">0</b></p><button id="restartButton">Play again <i>↻</i></button></div></div>
+
+      <section id="boardWrap" class="board-wrap">
+        <canvas id="game" role="img" aria-label="Game board. Drag to aim, release to drop. Arrow keys aim, Space drops."></canvas>
+        <div id="toast" class="toast" aria-live="polite"></div>
+        <div id="ready" class="overlay ready">
+          <strong>Drag to aim, let go to drop</strong>
+          <span>Match two cats to make a bigger one. Keep the pile under the line.</span>
+        </div>
+        <div id="paused" class="overlay card-overlay hidden">
+          <div class="card">
+            <h2>Cat nap</h2>
+            <p>The pile is snoozing.</p>
+            <div class="card-actions">
+              <button id="resumeButton" class="button" type="button">Keep playing</button>
+              <button id="startOverButton" class="button ghost" type="button">Start over</button>
+            </div>
+          </div>
+        </div>
+        <div id="gameOver" class="overlay card-overlay hidden" role="dialog" aria-labelledby="gameOverTitle">
+          <div class="card">
+            <p id="newBest" class="badge hidden">New best!</p>
+            <h2 id="gameOverTitle">The pile got too floofy</h2>
+            <dl class="results">
+              <div><dt>Score</dt><dd id="finalScore">0</dd></div>
+              <div><dt>Biggest cat</dt><dd><canvas id="bestCat" width="80" height="80"></canvas><span id="bestCatName">Kitten</span></dd></div>
+            </dl>
+            <div class="card-actions">
+              <button id="restartButton" class="button" type="button">Play again</button>
+              <button id="shareButton" class="button ghost" type="button">Share score</button>
+            </div>
+          </div>
+        </div>
       </section>
-      <p class="hint">Hold and drag your kitty left or right · Release to drop</p>
-      <section class="evolution" aria-label="Cat evolution order">
-        <span class="evolution-title">CAT ORDER</span>
-        <div class="evolution-list">Kitten <b>→</b> Tabby <b>→</b> Calico <b>→</b> Tuxedo <b>→</b> Ragdoll <b>→</b> Maine Coon <b>→</b> Chonky <b>→</b> Cloud <b>→</b> Cosmic</div>
+
+      <div class="combo" aria-live="off">
+        <span class="combo-label">Zoomies</span>
+        <div id="comboPips" class="combo-pips" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+        <span id="comboText" class="combo-text">ready to pounce</span>
+      </div>
+
+      <section class="collection" aria-labelledby="collectionTitle">
+        <div class="collection-head">
+          <h2 id="collectionTitle">Cat collection</h2>
+          <span id="collectionCount">1 / 9</span>
+        </div>
+        <ol id="collectionList" class="collection-list"></ol>
+        <p id="collectionName" class="collection-name">Two of a kind make the next one along.</p>
       </section>
-      <button id="newGameButton" class="new-game">↻ Play Again</button>
-      <div id="toast" class="toast" aria-live="polite"></div>
-      <footer><span>ZOOMIES COMBOS</span><div id="comboPips" class="combo-pips"><i></i><i></i><i></i><i></i><i></i></div><span id="comboText">ready to pounce</span></footer>
+
+      <footer class="hint">
+        <span>Drag and release to drop</span>
+        <span class="keys">Keyboard: <kbd>←</kbd><kbd>→</kbd> aim · <kbd>Space</kbd> drop · <kbd>P</kbd> pause · <kbd>R</kbd> restart</span>
+      </footer>
     </main>
     <script src="./game.js"></script>
   </body>
